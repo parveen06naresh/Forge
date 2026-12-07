@@ -65,8 +65,6 @@ class Engine:
         self.waiting: list[Request] = []
         self.running: list[Request] = []
         self._next_rid = 0
-        self._stop = False
-        self._thread = threading.Thread(target=self._loop, name=f"forge-engine-{name}", daemon=True)
 
     @classmethod
     def build(cls, name: str, path: str, *, dtype: torch.dtype = torch.float32, device: str = "cpu",
@@ -92,13 +90,15 @@ class Engine:
 
     # ------------------------------------------------------------------ API (any thread)
     def start(self) -> Engine:
+        """Run this engine on a background thread of its own (tests, embedding). The CLI
+        instead runs all engines on the main thread with `EngineLoop`."""
+        self._loop = EngineLoop([self])
+        self._thread = threading.Thread(target=self._loop.run, name=f"forge-engine-{self.name}", daemon=True)
         self._thread.start()
         return self
 
     def stop(self) -> None:
-        with self._cv:
-            self._stop = True
-            self._cv.notify()
+        self._loop.stop()
         self._thread.join(timeout=10)
 
     def submit(self, prompt_ids: list[int], params: SamplingParams, on_token) -> Request:
@@ -140,27 +140,38 @@ class Engine:
         met = self.slo.record_request(r.ttft(), r.tpot())
         self.metrics.on_finish(r, met)
 
-    def _drain(self) -> bool:
+    def has_work(self) -> bool:
+        return bool(self._inbox or self._aborts or self.waiting or self.running)
+
+    def poll(self) -> None:
+        """Move new requests in and apply aborts (engine thread)."""
         with self._cv:
-            while not (self._stop or self._inbox or self._aborts or self.waiting or self.running):
-                self._cv.wait()
-            if self._stop:
-                return False
             self.waiting.extend(self._inbox)
             self._inbox.clear()
             aborts, self._aborts = self._aborts, []
         for r in aborts:
             if not r.finished:
                 self._finish(r, "abort")
-        return True
 
-    def _step(self) -> None:
+    def step(self) -> bool:
+        """One scheduling + execution step. Returns False if there was nothing to run."""
+        try:
+            return self._step()
+        except Exception:  # noqa: BLE001 - one bad step must not take the server down
+            log.error("engine %s step failed; failing in-flight requests:\n%s", self.name, traceback.format_exc())
+            for r in list(self.running) + list(self.waiting):
+                self._finish(r, "error")
+                if r.on_token is not None:
+                    r.on_token(None, "error")
+            return True
+
+    def _step(self) -> bool:
+        if not (self.waiting or self.running):
+            return False
         t0 = time.perf_counter()
         batch = self.scheduler.schedule(t0, self.waiting, self.running)
         if not batch:
-            with self._cv:
-                self._cv.wait(timeout=0.005)
-            return
+            return False
         pre = [(n, r.num_prefilled + n) for r, n in batch if r.in_prefill]
         dec = [r.context_len + 1 for r, n in batch if not r.in_prefill]
         overhead = time.perf_counter() - t0
@@ -179,19 +190,43 @@ class Engine:
                 r.on_token(tok, reason)
         if self.metrics.steps % 8 == 0:
             self.slo.update_state(len(self.waiting))
+        return True
 
-    def _loop(self) -> None:
+
+class EngineLoop:
+    """Steps every engine on one thread: the thread that calls `run`.
+
+    All model compute stays on that single thread on purpose. PyTorch's CPU thread pool
+    belongs to the thread that first uses it, and a second thread's pool competes with the
+    first one's spinning workers: measured on Qwen2.5-0.5B's shape, a decode step took
+    58 ms on the thread that profiled the model and 75 ms on another one.
+    """
+
+    def __init__(self, engines: list):
+        self.engines = engines
+        self.cv = threading.Condition()
+        self._stop = False
+        for e in engines:
+            e._cv = self.cv
+
+    def run(self) -> None:
         while True:
-            try:
-                if not self._drain():
+            with self.cv:
+                while not self._stop and not any(e.has_work() for e in self.engines):
+                    self.cv.wait(timeout=0.5)
+                if self._stop:
                     return
-                self._step()
-            except Exception:  # noqa: BLE001 - one bad step must not take the server down
-                log.error("engine %s step failed; failing in-flight requests:\n%s", self.name, traceback.format_exc())
-                for r in list(self.running) + list(self.waiting):
-                    self._finish(r, "error")
-                    if r.on_token is not None:
-                        r.on_token(None, "error")
+            ran = False
+            for e in self.engines:
+                e.poll()
+                ran |= e.step()
+            if not ran:  # work is queued but nothing could run this instant
+                time.sleep(0.002)
+
+    def stop(self) -> None:
+        with self.cv:
+            self._stop = True
+            self.cv.notify_all()
 
 
 def encode_chat(tokenizer, messages: list[dict]) -> list[int]:

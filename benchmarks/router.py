@@ -31,7 +31,7 @@ def exact(text: str, answer: str) -> bool:
 
 
 def answers(url: str, model: str, prompts: list[str], concurrency: int) -> list[str]:
-    bodies = [{"model": model, "messages": [{"role": "user", "content": p}], "max_tokens": 16, "temperature": 0}
+    bodies = [{"model": model, "messages": [{"role": "user", "content": p}], "max_tokens": 32, "temperature": 0}
               for p in prompts]
     res, _ = asyncio.run(closed_loop(url, bodies, concurrency))
     bad = [r.error for r in res if not r.ok]

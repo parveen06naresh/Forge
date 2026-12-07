@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import signal
 import sys
 from pathlib import Path
 
@@ -87,20 +88,44 @@ def main(argv: list[str] | None = None) -> int:
         print(f"forge: error: {e}", file=sys.stderr)
         return 1
 
+    import threading
+
     import uvicorn
 
+    from .engine import EngineLoop
     from .server import create_app
 
-    for e in engines.values():
-        e.start()
     app = create_app(engines, router, args.max_tokens_default)
+    server = uvicorn.Server(uvicorn.Config(app, host=args.host, port=args.port, log_level="warning"))
     log.info("serving %s on http://%s:%d", ", ".join(engines), args.host, args.port)
-    try:
-        uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
-    finally:
+    if args.baseline:
         for e in engines.values():
-            e.stop()
-    return 0
+            e.start()
+        try:
+            server.run()
+        finally:
+            for e in engines.values():
+                e.stop()
+        return 0
+
+    # Model compute runs on this (main) thread; HTTP runs on a second thread.
+    loop = EngineLoop(list(engines.values()))
+    http = threading.Thread(target=server.run, name="forge-http", daemon=True)
+    http.start()
+    stop = threading.Event()
+
+    def watch_http():  # if the HTTP server stops (e.g. port in use), stop the engine loop too
+        http.join()
+        stop.set()
+        loop.stop()
+
+    threading.Thread(target=watch_http, daemon=True).start()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, lambda *_: loop.stop())
+    loop.run()
+    server.should_exit = True
+    http.join(timeout=10)
+    return 0 if not stop.is_set() or server.started else 1
 
 
 if __name__ == "__main__":

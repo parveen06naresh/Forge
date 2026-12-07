@@ -1,0 +1,9 @@
+{
+  "name": "forge-l",
+  "params": 3246336,
+  "steps": 6000,
+  "batch_size": 128,
+  "peak_lr": 0.001,
+  "train_seconds": 3135.6,
+  "exact_match_400": 0.995
+}

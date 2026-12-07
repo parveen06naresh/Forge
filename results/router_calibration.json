@@ -1,0 +1,58 @@
+{
+  "machine": {
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "cores": 4,
+    "torch_threads": 4,
+    "python": "3.13.18",
+    "torch": "2.15.0+cu132",
+    "device": "cpu"
+  },
+  "models": [
+    "forge-s",
+    "forge-l"
+  ],
+  "epsilon": 0.02,
+  "delta": 0.1,
+  "train_accuracy": {
+    "forge-s": 0.8643,
+    "forge-l": 0.9953
+  },
+  "cal_accuracy": {
+    "forge-s": 0.8667,
+    "forge-l": 0.9947
+  },
+  "certificate": {
+    "setting": 0.9226647421717643,
+    "index": 124,
+    "epsilon": 0.02,
+    "delta": 0.1,
+    "n_cal": 1500,
+    "empirical_risk": 0.014666666666666666,
+    "risk_ucb": 0.01949906759111983,
+    "tested": 126
+  },
+  "cal_share_to_small": 0.6747,
+  "cal_routed_accuracy": 0.9807,
+  "by_family": {
+    "add": {
+      "share_to_small": 0.3862,
+      "forge-s": 0.7619,
+      "forge-l": 0.9894
+    },
+    "sub": {
+      "share_to_small": 0.3753,
+      "forge-s": 0.7654,
+      "forge-l": 0.9926
+    },
+    "reverse": {
+      "share_to_small": 0.992,
+      "forge-s": 0.9599,
+      "forge-l": 0.9973
+    },
+    "sort": {
+      "share_to_small": 1.0,
+      "forge-s": 1.0,
+      "forge-l": 1.0
+    }
+  }
+}

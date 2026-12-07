@@ -4,5 +4,6 @@
   "steps": 2500,
   "batch_size": 128,
   "train_seconds": 268.1,
-  "exact_match_400": 0.8125
+  "exact_match_400": 0.865,
+  "peak_lr": 0.003
 }

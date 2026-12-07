@@ -123,42 +123,45 @@ def cmd_throughput(a) -> None:
 
 # --------------------------------------------------------------------- 5: SLO controller on vs off
 def cmd_slo(a) -> None:
-    rng = np.random.default_rng(a.seed)
-    gaps = rng.exponential(1.0 / a.rate, a.requests)
-    arrivals = np.cumsum(gaps) - gaps[0]
-    # Mixed prompt lengths: mostly short chat turns, some long documents (prefill pressure).
-    long_mask = rng.random(a.requests) < a.long_frac
-    short = filler_prompts(a.requests, a.short_words, seed=2)
-    long = filler_prompts(a.requests, a.long_words, seed=3)
-    out = {"benchmark": "slo", "machine": machine(), "model": a.model, "rate_rps": a.rate, "requests": a.requests,
+    out = {"benchmark": "slo", "machine": machine(), "model": a.model, "requests": a.requests,
            "tpot_limit_s": a.tpot_ms / 1e3, "ttft_limit_s": a.ttft_ms / 1e3, "max_tokens": a.max_tokens,
            "long_frac": a.long_frac, "short_words": a.short_words, "long_words": a.long_words, "runs": []}
-    for mode in ("off", "on"):
-        args = ["--model", a.model, "--slo-controller", mode, "--slo-tpot-ms", str(a.tpot_ms),
-                "--slo-ttft-ms", str(a.ttft_ms), "--usd-per-hour", str(a.usd_per_hour)]
-        with Server(args, a.port, ROOT / f"results/logs/slo-{mode}.log") as srv:
-            name = srv.get("/health")["models"][0]
-            asyncio.run(closed_loop(srv.url, [{"model": name, "messages": [{"role": "user", "content": short[0]}],
-                                               "max_tokens": 4, "ignore_eos": True}], 1))
-            bodies = [{"model": name, "messages": [{"role": "user", "content": long[i] if long_mask[i] else short[i]}],
-                       "max_tokens": a.max_tokens, "temperature": 0, "ignore_eos": True} for i in range(a.requests)]
-            res, wall = asyncio.run(open_loop(srv.url, bodies, arrivals.tolist()))
-            ok = [r for r in res if r.ok]
-            tpot_lim, ttft_lim = a.tpot_ms / 1e3, a.ttft_ms / 1e3
-            within = [r.ttft <= ttft_lim and (not r.itl or float(np.mean(r.itl)) <= tpot_lim) for r in ok]
-            itl = [g for r in ok for g in r.itl]
-            s = summarize(res, wall, a.usd_per_hour)
-            s.update(controller=mode,
-                     requests_within_slo=round(sum(within) / len(res), 4),
-                     requests_within_tpot=round(sum(1 for r in ok if not r.itl or np.mean(r.itl) <= tpot_lim) / len(res), 4),
-                     requests_within_ttft=round(sum(1 for r in ok if r.ttft <= ttft_lim) / len(res), 4),
-                     tokens_within_tpot=round(float(np.mean(np.array(itl) <= tpot_lim)), 4) if itl else None,
-                     server_slo_status=srv.get("/v1/slo")[name])
-            out["runs"].append(s)
-            print(json.dumps({k: s[k] for k in ("controller", "requests_within_slo", "requests_within_tpot",
-                                                "requests_within_ttft", "itl_p99_s", "ttft_p99_s", "tokens_per_s")}),
-                  flush=True)
-            save(a.out, out)
+    for rate in a.rate:
+        rng = np.random.default_rng(a.seed)
+        gaps = rng.exponential(1.0 / rate, a.requests)
+        arrivals = np.cumsum(gaps) - gaps[0]
+        # Mixed prompt lengths: mostly short chat turns, some long documents (prefill pressure).
+        long_mask = rng.random(a.requests) < a.long_frac
+        short = filler_prompts(a.requests, a.short_words, seed=2)
+        long = filler_prompts(a.requests, a.long_words, seed=3)
+        for mode in ("off", "on"):
+            args = ["--model", a.model, "--slo-controller", mode, "--slo-tpot-ms", str(a.tpot_ms),
+                    "--slo-ttft-ms", str(a.ttft_ms), "--usd-per-hour", str(a.usd_per_hour)]
+            with Server(args, a.port, ROOT / f"results/logs/slo-{rate}-{mode}.log") as srv:
+                name = srv.get("/health")["models"][0]
+                asyncio.run(closed_loop(srv.url, [{"model": name, "messages": [{"role": "user", "content": short[0]}],
+                                                   "max_tokens": 4, "ignore_eos": True}], 1))
+                bodies = [{"model": name,
+                           "messages": [{"role": "user", "content": long[i] if long_mask[i] else short[i]}],
+                           "max_tokens": a.max_tokens, "temperature": 0, "ignore_eos": True} for i in range(a.requests)]
+                res, wall = asyncio.run(open_loop(srv.url, bodies, arrivals.tolist()))
+                ok = [r for r in res if r.ok]
+                tpot_lim, ttft_lim = a.tpot_ms / 1e3, a.ttft_ms / 1e3
+                in_tpot = [not r.itl or float(np.mean(r.itl)) <= tpot_lim for r in ok]
+                in_ttft = [r.ttft <= ttft_lim for r in ok]
+                itl = [g for r in ok for g in r.itl]
+                s = summarize(res, wall, a.usd_per_hour)
+                s.update(rate_rps=rate, controller=mode,
+                         requests_within_slo=round(sum(x and y for x, y in zip(in_tpot, in_ttft)) / len(res), 4),
+                         requests_within_tpot=round(sum(in_tpot) / len(res), 4),
+                         requests_within_ttft=round(sum(in_ttft) / len(res), 4),
+                         tokens_within_tpot=round(float(np.mean(np.array(itl) <= tpot_lim)), 4) if itl else None,
+                         server_slo_status=srv.get("/v1/slo")[name])
+                out["runs"].append(s)
+                print(json.dumps({k: s[k] for k in ("rate_rps", "controller", "requests_within_slo",
+                                                    "requests_within_tpot", "requests_within_ttft", "tokens_within_tpot",
+                                                    "itl_p99_s", "ttft_p99_s", "tokens_per_s")}), flush=True)
+                save(a.out, out)
 
 
 # --------------------------------------------------------------------- 4: router cost and quality
@@ -168,14 +171,14 @@ def cmd_router(a) -> None:
     items = dataset(a.requests, seed=a.seed)
     out = {"benchmark": "router", "machine": machine(), "requests": a.requests, "concurrency": a.concurrency,
            "usd_per_hour": a.usd_per_hour, "router": a.router, "runs": []}
+    both = ["--model", a.large, "--model", a.small, "--router", a.router]
     plans = [("naive", "large", ["--baseline", "--model", a.large]),
-             ("forge", "large", ["--model", a.large, "--model", a.small, "--router", a.router]),
-             ("forge", "auto", ["--model", a.large, "--model", a.small, "--router", a.router])]
+             ("forge", "small", both), ("forge", "large", both), ("forge", "auto", both)]
     for kind, target, args in plans:
         with Server([*args, "--usd-per-hour", str(a.usd_per_hour)], a.port,
                     ROOT / f"results/logs/router-{kind}-{target}.log") as srv:
-            model = Path(a.large).name if target == "large" else "auto"
-            bodies = [{"model": model, "messages": [{"role": "user", "content": p}], "max_tokens": 16,
+            model = {"large": Path(a.large).name, "small": Path(a.small).name, "auto": "auto"}[target]
+            bodies = [{"model": model, "messages": [{"role": "user", "content": p}], "max_tokens": 32,
                        "temperature": 0} for p, *_ in items]
             res, wall = asyncio.run(closed_loop(srv.url, bodies, a.concurrency))
             s = summarize(res, wall, a.usd_per_hour)
@@ -208,9 +211,9 @@ def main() -> None:
 
     s = sub.add_parser("slo", parents=[common])
     s.add_argument("--model", required=True)
-    s.add_argument("--rate", type=float, default=0.5, help="Poisson arrival rate, requests/s")
-    s.add_argument("--requests", type=int, default=100)
-    s.add_argument("--tpot-ms", type=float, default=400)
+    s.add_argument("--rate", type=float, nargs="+", default=[0.5, 1.0], help="Poisson arrival rates, requests/s")
+    s.add_argument("--requests", type=int, default=120)
+    s.add_argument("--tpot-ms", type=float, default=250)
     s.add_argument("--ttft-ms", type=float, default=10000)
     s.add_argument("--max-tokens", type=int, default=48)
     s.add_argument("--long-frac", type=float, default=0.25)
@@ -223,7 +226,7 @@ def main() -> None:
     r.add_argument("--small", required=True)
     r.add_argument("--large", required=True)
     r.add_argument("--router", required=True)
-    r.add_argument("--requests", type=int, default=600)
+    r.add_argument("--requests", type=int, default=2000)
     r.add_argument("--concurrency", type=int, default=16)
     r.add_argument("--seed", type=int, default=7)
     r.add_argument("--out", default="results/router_bench.json")

@@ -1,0 +1,110 @@
+{
+  "benchmark": "router",
+  "machine": {
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "cores": 4,
+    "torch_threads": 4,
+    "python": "3.13.18",
+    "torch": "2.15.0+cu132",
+    "device": "cpu"
+  },
+  "requests": 2000,
+  "concurrency": 16,
+  "usd_per_hour": 0.179,
+  "router": "results/router_policy.json",
+  "runs": [
+    {
+      "requests": 2000,
+      "failed": 0,
+      "completion_tokens": 12698,
+      "wall_s": 41.684,
+      "tokens_per_s": 304.623,
+      "ttft_p50_s": 0.31856,
+      "ttft_p99_s": 0.4633,
+      "itl_p50_s": 0.00237,
+      "itl_p99_s": 0.00705,
+      "tpot_p50_s": 0.00234,
+      "tpot_p99_s": 0.00548,
+      "e2e_p50_s": 0.33252,
+      "e2e_p99_s": 0.47946,
+      "usd_per_1m_tokens": 0.1632,
+      "errors": [],
+      "server": "naive",
+      "model": "forge-l",
+      "accuracy": 0.9935,
+      "routed_to": {
+        "forge-l": 2000
+      }
+    },
+    {
+      "requests": 2000,
+      "failed": 0,
+      "completion_tokens": 12741,
+      "wall_s": 7.909,
+      "tokens_per_s": 1610.94,
+      "ttft_p50_s": 0.02381,
+      "ttft_p99_s": 0.07258,
+      "itl_p50_s": 0.00698,
+      "itl_p99_s": 0.02693,
+      "tpot_p50_s": 0.00602,
+      "tpot_p99_s": 0.01692,
+      "e2e_p50_s": 0.05442,
+      "e2e_p99_s": 0.17466,
+      "usd_per_1m_tokens": 0.0309,
+      "errors": [],
+      "server": "forge",
+      "model": "forge-s",
+      "accuracy": 0.8675,
+      "routed_to": {
+        "forge-s": 2000
+      }
+    },
+    {
+      "requests": 2000,
+      "failed": 0,
+      "completion_tokens": 12698,
+      "wall_s": 12.42,
+      "tokens_per_s": 1022.42,
+      "ttft_p50_s": 0.03026,
+      "ttft_p99_s": 0.08945,
+      "itl_p50_s": 0.01178,
+      "itl_p99_s": 0.03318,
+      "tpot_p50_s": 0.01196,
+      "tpot_p99_s": 0.0256,
+      "e2e_p50_s": 0.08245,
+      "e2e_p99_s": 0.28361,
+      "usd_per_1m_tokens": 0.0486,
+      "errors": [],
+      "server": "forge",
+      "model": "forge-l",
+      "accuracy": 0.9935,
+      "routed_to": {
+        "forge-l": 2000
+      }
+    },
+    {
+      "requests": 2000,
+      "failed": 0,
+      "completion_tokens": 12725,
+      "wall_s": 11.079,
+      "tokens_per_s": 1148.541,
+      "ttft_p50_s": 0.02102,
+      "ttft_p99_s": 0.06493,
+      "itl_p50_s": 0.01157,
+      "itl_p99_s": 0.03038,
+      "tpot_p50_s": 0.01158,
+      "tpot_p99_s": 0.02707,
+      "e2e_p50_s": 0.07221,
+      "e2e_p99_s": 0.26094,
+      "usd_per_1m_tokens": 0.0433,
+      "errors": [],
+      "server": "forge",
+      "model": "auto",
+      "accuracy": 0.978,
+      "routed_to": {
+        "forge-l": 613,
+        "forge-s": 1387
+      }
+    }
+  ]
+}

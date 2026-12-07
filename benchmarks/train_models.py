@@ -30,9 +30,9 @@ CHAT_TEMPLATE = (
 )
 SIZES = {
     "forge-s": dict(hidden_size=128, num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
-                    intermediate_size=384, steps=2500),
+                    intermediate_size=384, steps=2500, lr=3e-3),
     "forge-l": dict(hidden_size=256, num_hidden_layers=4, num_attention_heads=8, num_key_value_heads=4,
-                    intermediate_size=768, steps=5000),
+                    intermediate_size=768, steps=6000, lr=1e-3),
 }
 
 
@@ -75,7 +75,7 @@ def exact_match(model, tok, n: int = 400, seed: int = 999) -> float:
     for p, a, _, _ in dataset(n, seed):
         _, h = encode(tok, p, a)
         ids = torch.tensor([encode(tok, p, a)[0][:h]])
-        out = model.generate(ids, max_new_tokens=16, do_sample=False, eos_token_id=tok.eos_token_id,
+        out = model.generate(ids, max_new_tokens=32, do_sample=False, eos_token_id=tok.eos_token_id,
                              pad_token_id=tok.pad_token_id)
         ok += tok.decode(out[0, ids.shape[1]:], skip_special_tokens=True).strip() == a
     model.train()
@@ -84,17 +84,17 @@ def exact_match(model, tok, n: int = 400, seed: int = 999) -> float:
 
 def train(name: str, tok, out: Path, batch_size: int, seed: int) -> dict:
     spec = dict(SIZES[name])
-    steps = spec.pop("steps")
+    steps, peak = spec.pop("steps"), spec.pop("lr")
     torch.manual_seed(seed)
     cfg = LlamaConfig(vocab_size=len(tok), max_position_embeddings=256, rms_norm_eps=1e-5, tie_word_embeddings=True,
                       bos_token_id=None, eos_token_id=tok.eos_token_id, pad_token_id=tok.pad_token_id, **spec)
     model = LlamaForCausalLM(cfg)
-    opt = torch.optim.AdamW(model.parameters(), lr=3e-3, betas=(0.9, 0.98), weight_decay=0.01)
+    opt = torch.optim.AdamW(model.parameters(), lr=peak, betas=(0.9, 0.98), weight_decay=0.01)
     rng = random.Random(seed)
     warm = 200
     t0 = time.time()
     for step in range(1, steps + 1):
-        lr = 3e-3 * min(step / warm, 0.5 * (1 + math.cos(math.pi * (step - warm) / max(1, steps - warm))))
+        lr = peak * min(step / warm, 0.5 * (1 + math.cos(math.pi * (step - warm) / max(1, steps - warm))))
         for g in opt.param_groups:
             g["lr"] = lr
         ids, labels = batch(tok, rng, batch_size)
@@ -110,7 +110,7 @@ def train(name: str, tok, out: Path, batch_size: int, seed: int) -> dict:
     model.save_pretrained(path)
     tok.save_pretrained(path)
     info = {"name": name, "params": sum(p.numel() for p in model.parameters()), "steps": steps,
-            "batch_size": batch_size, "train_seconds": round(time.time() - t0, 1), "exact_match_400": acc}
+            "batch_size": batch_size, "peak_lr": peak, "train_seconds": round(time.time() - t0, 1), "exact_match_400": acc}
     (path / "training.json").write_text(json.dumps(info, indent=2))
     print(json.dumps(info), flush=True)
     return info
