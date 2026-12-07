@@ -71,9 +71,18 @@ class Engine:
               kv_cache_tokens: int = 32768, block_size: int = 16, max_num_seqs: int = 64,
               max_step_tokens: int = 512, tpot_limit: float = 0.25, ttft_limit: float = 5.0,
               slo_controller: bool = True, profile_steps: int = 48, usd_per_hour: float = 0.179,
-              max_model_len: int | None = None, seed: int = 0) -> Engine:
+              max_model_len: int | None = None, compile: bool = True, seed: int = 0) -> Engine:
         tok = load_tokenizer(path)
         model = PagedLM.from_pretrained(path, device=device, dtype=dtype, max_len=max_model_len)
+        if compile:  # before profiling, so the latency model fits the program that will serve
+            from .compiler import compile_model
+
+            compiled = compile_model(model)
+            model.forward, r = compiled.forward, compiled.report
+            log.info("%s: compiled (%s backend) in %.2fs: %d -> %d operators, %d generated kernels", name,
+                     r.backend, r.compile_seconds, sum(r.ops_before.values()) - r.ops_before.get("param", 0),
+                     sum(r.ops_after.values()) - r.ops_after.get("param", 0) - r.ops_after.get("slice_cols", 0),
+                     len(r.kernels))
         cache = PagedKVCache.for_budget(model.cfg, kv_cache_tokens, block_size, dtype, device)
         ex = Executor(model, cache, seed)
         t0 = time.perf_counter()

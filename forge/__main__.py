@@ -41,6 +41,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--profile-steps", type=int, default=48, help="timed steps used to fit the latency model")
     s.add_argument("--usd-per-hour", type=float, default=0.179,
                    help="machine price for cost metrics (default: AWS c7i.xlarge on-demand, us-east-1)")
+    s.add_argument("--compile", choices=["on", "off"], default="on",
+                   help="run the graph compiler (operator fusion + generated kernels) on each model")
     s.add_argument("--baseline", action="store_true", help="serve with the naive sequential engine instead")
     s.add_argument("--seed", type=int, default=0)
     return ap
@@ -66,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ModelLoadError(f"model {name!r} is listed twice")
             log.info("loading %s%s", spec, " (naive baseline)" if args.baseline else "")
             if args.baseline:
-                engines[name] = NaiveEngine(name, spec, DTYPES[args.dtype], args.usd_per_hour, args.seed)
+                engines[name] = NaiveEngine(name, spec, DTYPES[args.dtype], args.usd_per_hour, args.seed, args.device)
             else:
                 engines[name] = Engine.build(
                     name, spec, dtype=DTYPES[args.dtype], device=args.device, kv_cache_tokens=args.kv_cache_tokens,
@@ -74,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
                     max_step_tokens=args.max_step_tokens, tpot_limit=args.slo_tpot_ms / 1e3,
                     ttft_limit=args.slo_ttft_ms / 1e3, slo_controller=args.slo_controller == "on",
                     profile_steps=args.profile_steps, usd_per_hour=args.usd_per_hour,
-                    max_model_len=args.max_model_len, seed=args.seed)
+                    max_model_len=args.max_model_len, compile=args.compile == "on", seed=args.seed)
         router = None
         if args.router:
             try:

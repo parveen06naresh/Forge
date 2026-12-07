@@ -1,7 +1,8 @@
 # Forge
 
 **An OpenAI-compatible LLM inference server, built from the engine up: continuous batching,
-chunked prefill and a paged KV cache in our own code, a router that sends each request to the
+chunked prefill and a paged KV cache in our own code, a graph compiler that fuses the model's
+operators and generates C++ kernels for the executor, a router that sends each request to the
 cheapest model that answers it well, and an SLO controller that holds per-token latency under a
 promised limit and says so when it cannot.**
 
@@ -27,16 +28,50 @@ standard KV cache, behind the same HTTP API and benchmark client.
 
 | Concurrent users | Forge tok/s | Naive tok/s | Speedup | Forge TTFT p50 / p99 | Naive TTFT p50 / p99 | Forge per-token p50 / p99 | Naive per-token p50 / p99 | Forge $/1M tok | Naive $/1M tok |
 |---|---|---|---|---|---|---|---|---|---|
-| 1 | 15.2 | 14.0 | 1.1x | 0.30 s / 0.44 s | 0.49 s / 0.59 s | 60 ms / 91 ms | 64 ms / 94 ms | $3.28 | $3.56 |
-| 16 | 70.5 | 13.7 | 5.2x | 2.18 s / 5.09 s | 69.23 s / 72.47 s | 157 ms / 1,077 ms | 64 ms / 96 ms | $0.70 | $3.64 |
-| 64 | 102.0 | 13.6 | 7.5x | 10.57 s / 21.60 s | 147.55 s / 293.85 s | 315 ms / 1,342 ms | 65 ms / 93 ms | $0.49 | $3.65 |
+| 1 | 12.8 | 12.6 | 1.0x | 0.37 s / 0.53 s | 0.53 s / 0.61 s | 72 ms / 100 ms | 71 ms / 106 ms | $3.89 | $3.95 |
+| 16 | 64.5 | 12.0 | 5.4x | 2.69 s / 5.66 s | 78.20 s / 83.10 s | 159 ms / 1,276 ms | 74 ms / 108 ms | $0.77 | $4.15 |
+| 64 | 95.8 | 11.8 | 8.1x | 13.50 s / 24.74 s | 169.89 s / 338.19 s | 323 ms / 1,558 ms | 76 ms / 109 ms | $0.52 | $4.21 |
 
-What this shows: at 64 users Forge serves **7.5x the tokens per second** at **one seventh of the
-cost per token**, and the median user waits 10.6 s for a first token instead of 148 s. The naive
+What this shows: at 64 users Forge serves **8.1x the tokens per second** at **one eighth of the
+cost per token**, and the median user waits 13.5 s for a first token instead of 170 s. The naive
 server's per-token latency stays low because it serves one user at a time while everyone else
-waits in line. Forge's p99 per-token latency in this run (1.3 s) is the cost of mixing 512-token
+waits in line. Forge's p99 per-token latency in this run (1.6 s) is the cost of mixing 512-token
 prompt chunks into decode steps with the SLO controller off; the controller fixes exactly that
-(next table).
+(table 5). This run (Forge with the compiler on, Forge eager and naive, back to back on the same
+VM) is a little slower across the board than the first run on the same VM type (102 tok/s at 64
+users then, 95.8 now; naive 13.6 then, 11.8 now), so compare rows within one table, not across runs.
+
+### Graph compiler
+
+`forge/compiler/` lowers the model to a graph IR, rewrites it, plans its memory and generates
+shape-specialised C++ kernels for the fused operators (details under Architecture). Per engine
+step, eager vs compiled, same process, interleaved, median of 15 (`python -m benchmarks.compiler_bench`):
+
+Backend cpp: 435 -> 222 operators, 4 generated kernels, compiled in 0.199 s; activation memory 72,960 bytes/token planned vs 2,691,072 unplanned.
+
+| Step | Eager | Compiled | Speedup | Max relative logit difference |
+|---|---|---|---|---|
+| decode, 1 sequence at context 200 | 76.9 ms | 70.2 ms | 1.095x | 2.1e-06 |
+| decode, 16 sequences at context 200 | 166.7 ms | 164.2 ms | 1.015x | 3.2e-06 |
+| decode, 64 sequences at context 200 | 369.2 ms | 344.9 ms | 1.070x | 3.2e-06 |
+| prefill, 128-token prompt chunk | 339.9 ms | 333.2 ms | 1.020x | 2.0e-06 |
+| prefill, 512-token prompt chunk | 1587.5 ms | 1465.2 ms | 1.084x | 1.6e-06 |
+
+End to end through the server (same throughput benchmark as table 1, `--compile on` vs `--compile off`):
+
+| Concurrent users | Compiled tok/s | Eager tok/s | Change | Compiled per-token p50 | Eager per-token p50 |
+|---|---|---|---|---|---|
+| 1 | 12.8 | 12.8 | -0.5% | 72 ms | 72 ms |
+| 16 | 64.5 | 61.8 | +4.5% | 159 ms | 180 ms |
+| 64 | 95.8 | 84.6 | +13.3% | 323 ms | 385 ms |
+
+The honest reading: on this CPU most of a step is matrix multiplies, which the compiler leaves to
+PyTorch's GEMM (as device compilers hand matmuls to the matrix engine). What it removes is the
+rest: about half the operators (435 to 222), every intermediate allocation (2.7 MB per token
+becomes 73 KB of reused buffers), and repeated per-layer work. That is worth 2-10% per step and
+**13% end to end at 64 users**, where those savings add up; at 1 user it is noise. The compiled
+program produces the same greedy tokens as the eager one (tests check this for every model family
+on both backends) with logits within 3e-6.
 
 ### 5. SLO controller on vs off
 
@@ -127,6 +162,8 @@ client ──HTTP──▶ API server (FastAPI, OpenAI /v1/chat/completions, SSE
                     │        ▲ measured step time
                     ▼        │
                  Executor: packed step over a paged KV cache, sampling                forge/executor.py, forge/model.py
+                    │  runs the program from ▼ in place of the eager forward pass
+                 Graph compiler: IR -> fusion passes -> memory plan -> C++ kernels      forge/compiler/
                     │
                  C++17 core: block allocator, budget search, Moore-Hodgson, ACI       forge/csrc/core.cpp (from Pacer)
                     │
@@ -153,6 +190,24 @@ client ──HTTP──▶ API server (FastAPI, OpenAI /v1/chat/completions, SSE
 * **Executor** (`forge/model.py`). Loads Hugging Face weights (Llama, Mistral, Qwen2, Qwen3
   families) and runs Forge's own forward pass over the packed batch. Tests check its logits and
   greedy tokens against `transformers` for Llama (default and Llama-3 RoPE scaling), Mistral, Qwen2 and Qwen3.
+* **Graph compiler** (`forge/compiler/`). `frontend.py` lowers the loaded model to an SSA graph
+  whose values have a symbolic row count (`T` tokens in the step, `S` sequences) and static
+  widths, one operator per step of the eager forward pass. `passes.py` then runs, in order:
+  common-subexpression elimination (the per-layer RoPE table gathers become one per step);
+  gather sinking (the last residual add moves after the "last token per sequence" gather, so it
+  runs on S rows instead of T); GEMM fusion (Q, K, V become one QKV GEMM over concatenated
+  weights and gate, up become one gate_up GEMM, with outputs as column views); SiLU-mul fusion;
+  RoPE fusion (rotary embedding of Q and K, and Qwen3's per-head norms, read straight out of the
+  QKV buffer); add + RMSNorm fusion (one pass produces the residual and its norm); dead-code
+  elimination. `plan_memory` assigns every intermediate to a reusable buffer by liveness (views
+  share their parent's buffer; a kernel's output never aliases its input). `codegen.py` emits one
+  `extern "C"` C++ function per fused operator with widths, head counts, offsets and epsilon baked
+  in as constants, compiles them once with `-O3 -march=native` and OpenMP SIMD pragmas (no OpenMP
+  runtime, which would fight PyTorch's thread pool), caches the `.so` by source hash and loads it
+  with ctypes. `runtime.py` runs the program: GEMMs write straight into planned buffers, fused
+  operators call the generated kernels, and attention metadata is built once per step instead of
+  once per layer. The `torch` backend runs the same optimised graph with PyTorch ops for GPUs and
+  half precision. On by default; `--compile off` serves the eager forward pass.
 * **One process.** Model compute runs on the main thread and HTTP on a second one. (Running the
   model on a second thread made each decode step 58 → 75 ms: PyTorch's CPU pool of the first
   thread kept spinning.)
@@ -166,14 +221,16 @@ client ──HTTP──▶ API server (FastAPI, OpenAI /v1/chat/completions, SSE
 | C++17 core: block allocator, budget planner, Moore-Hodgson, online conformal | Pacer `pacer/csrc/core.cpp` (PR #1), unchanged logic |
 | Latency features, profiler, conformal margin | Pacer `pacer/costmodel.py`, `pacer/profiler.py` |
 | Router scorer, Ladder, Learn-then-Test | Thrift `thrift_llm/router.py`, `thrift_llm/risk.py` |
+| Graph compiler: IR, passes, memory planner, C++ code generator, runtime | New in Forge |
 | New in Forge | HF weight loading and RoPE variants, OpenAI API and streaming, SLO controller logic around Pacer's parts (admission, honest status), metrics, single-thread engine loop, naive baseline, benchmarks, tests |
 
 ## Reproduce
 
 ```bash
-python -m pytest -q                                          # 50 tests: unit + a real server integration test
+python -m pytest -q                                          # 80 tests: unit, compiler, a real server integration test
 python -m benchmarks.make_shape_model                        # Qwen2.5-0.5B-shaped model (random weights)
-python -m benchmarks.bench throughput --model models/qwen2.5-0.5b-shape    # tables 1-4  (~25 min)
+python -m benchmarks.bench throughput --model models/qwen2.5-0.5b-shape --servers forge forge-eager naive  # tables 1-4 + compile on/off (~35 min)
+python -m benchmarks.compiler_bench --model models/qwen2.5-0.5b-shape      # per-step eager vs compiled
 python -m benchmarks.bench slo --model models/qwen2.5-0.5b-shape           # table 5    (~35 min)
 python -m benchmarks.train_models --out models               # forge-s and forge-l (already in the repo; ~1 h)
 python -m benchmarks.router --small models/forge-s --large models/forge-l  # train + certify the router
@@ -203,6 +260,9 @@ Server logs from each benchmark run go to `results/logs/` (not committed).
 * Under overload the controller protects per-token latency and TTFT pays; a TTFT-aware admission
   policy (and Pacer's slack banking) is the next step.
 * One process, one device; no tensor parallelism, no prefix caching, no quantisation.
+* The compiler generates code for the element-wise and normalisation operators only. GEMMs stay
+  on PyTorch and attention on PyTorch's SDPA over gathered blocks; a generated paged-attention
+  kernel (and a Metal or CUDA code generator instead of the `torch` backend) is the next step.
 * Not built on purpose: auth, UI, database.
 
 ## License

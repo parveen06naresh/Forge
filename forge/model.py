@@ -93,6 +93,37 @@ class PagedAttentionWorkspace:
         return kv[:, :max_len].transpose(1, 2)
 
 
+@dataclass
+class AttentionMeta:
+    """Per-step attention bookkeeping. It is the same for every layer, so the compiled path
+    builds it once per step; the eager path rebuilds it in every layer."""
+    decode_tok: torch.Tensor | None          # packed index of each decode token
+    decode_tables: list[list[int]]
+    decode_len: int                          # longest decode context
+    decode_mask: torch.Tensor | None         # [B, 1, 1, L] additive length mask
+    prefill: list[tuple[int, int, int, list[int], torch.Tensor]]  # (start, end, ctx_len, table, causal mask)
+
+    @classmethod
+    def build(cls, inp: StepInput, device, dtype) -> AttentionMeta:
+        decode = [s for s, (a, b) in enumerate(inp.seq_spans) if b - a == 1]
+        tok = mask = None
+        L = 0
+        if decode:
+            lens = torch.tensor([inp.ctx_lens[s] for s in decode], device=device)
+            L = int(lens.max())
+            valid = torch.arange(L, device=device)[None, :] < lens[:, None]
+            mask = torch.zeros(valid.shape, dtype=dtype, device=device).masked_fill_(~valid, float("-inf"))
+            mask = mask[:, None, None, :]
+            tok = torch.tensor([inp.seq_spans[s][0] for s in decode], device=device)
+        prefill = []
+        for s, (a, b) in enumerate(inp.seq_spans):
+            if b - a > 1:
+                n, L_s = b - a, inp.ctx_lens[s]
+                causal = torch.ones(n, L_s, dtype=torch.bool, device=device).tril(diagonal=L_s - n)
+                prefill.append((a, b, L_s, inp.block_tables[s], causal))
+        return cls(tok, [inp.block_tables[s] for s in decode], L, mask, prefill)
+
+
 class PagedLM:
     """Weights + forward pass. Create with `PagedLM.from_pretrained(name_or_path)`."""
 
@@ -152,6 +183,30 @@ class PagedLM:
     def _lin(self, x: torch.Tensor, name: str) -> torch.Tensor:
         return F.linear(x, self.w[name + ".weight"], self.w.get(name + ".bias"))
 
+    def attend(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, inp: StepInput, meta: AttentionMeta,
+               k_cache: torch.Tensor, v_cache: torch.Tensor) -> torch.Tensor:
+        """Paged attention for one layer. q: [T, H, D]; k, v: [T, Hkv, D]. Returns [T, H, D].
+
+        Writes this step's K/V into their cache slots, then attends: decode tokens in one
+        padded, masked batch; each prompt chunk causally over its whole cached context.
+        """
+        c = self.cfg
+        k_cache.view(-1, c.n_kv_heads, c.head_dim)[inp.slot_mapping] = k
+        v_cache.view(-1, c.n_kv_heads, c.head_dim)[inp.slot_mapping] = v
+        out = torch.empty_like(q)
+        if meta.decode_tok is not None:
+            kd = self.ws.gather(k_cache, meta.decode_tables, meta.decode_len, "k")
+            vd = self.ws.gather(v_cache, meta.decode_tables, meta.decode_len, "v")
+            od = F.scaled_dot_product_attention(q[meta.decode_tok].unsqueeze(2), kd, vd, attn_mask=meta.decode_mask,
+                                                enable_gqa=True)
+            out[meta.decode_tok] = od.squeeze(2)
+        for a, b, L, table, causal in meta.prefill:
+            kp = self.ws.gather(k_cache, [table], L, "k")[0]
+            vp = self.ws.gather(v_cache, [table], L, "v")[0]
+            op = F.scaled_dot_product_attention(q[a:b].transpose(0, 1), kp, vp, attn_mask=causal, enable_gqa=True)
+            out[a:b] = op.transpose(0, 1)
+        return out
+
     # ------------------------------------------------------------------------- forward
     def _attention(self, i: int, x: torch.Tensor, inp: StepInput, k_cache: torch.Tensor, v_cache: torch.Tensor):
         c = self.cfg
@@ -166,36 +221,7 @@ class PagedLM:
         cos, sin = self.cos[inp.positions], self.sin[inp.positions]
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
 
-        # Write this step's K/V into their paged slots. Cache layout: [num_blocks, bs, Hkv, D].
-        k_cache.view(-1, c.n_kv_heads, c.head_dim)[inp.slot_mapping] = k
-        v_cache.view(-1, c.n_kv_heads, c.head_dim)[inp.slot_mapping] = v
-
-        out = torch.empty_like(q)
-        decode = [s for s, (a, b) in enumerate(inp.seq_spans) if b - a == 1]
-        prefill = [s for s, (a, b) in enumerate(inp.seq_spans) if b - a > 1]
-
-        if decode:  # one query per sequence: batch them with a padded block gather and a length mask
-            lens = torch.tensor([inp.ctx_lens[s] for s in decode], device=x.device)
-            L = int(lens.max())
-            tables = [inp.block_tables[s] for s in decode]
-            kd = self.ws.gather(k_cache, tables, L, "k")
-            vd = self.ws.gather(v_cache, tables, L, "v")
-            valid = torch.arange(L, device=x.device)[None, :] < lens[:, None]
-            mask = torch.zeros(valid.shape, dtype=q.dtype, device=x.device).masked_fill_(~valid, float("-inf"))
-            tok = torch.tensor([inp.seq_spans[s][0] for s in decode], device=x.device)
-            od = F.scaled_dot_product_attention(q[tok].unsqueeze(2), kd, vd, attn_mask=mask[:, None, None, :],
-                                                enable_gqa=True)
-            out[tok] = od.squeeze(2)
-
-        for s in prefill:  # a prompt chunk attends causally over its whole cached context
-            a, b = inp.seq_spans[s]
-            n, L = b - a, inp.ctx_lens[s]
-            kp = self.ws.gather(k_cache, [inp.block_tables[s]], L, "k")[0]
-            vp = self.ws.gather(v_cache, [inp.block_tables[s]], L, "v")[0]
-            causal = torch.ones(n, L, dtype=torch.bool, device=x.device).tril(diagonal=L - n)
-            op = F.scaled_dot_product_attention(q[a:b].transpose(0, 1), kp, vp, attn_mask=causal, enable_gqa=True)
-            out[a:b] = op.transpose(0, 1)
-
+        out = self.attend(q, k, v, inp, AttentionMeta.build(inp, x.device, q.dtype), k_cache, v_cache)
         return self._lin(out.reshape(T, -1), p + "o_proj")
 
     @torch.inference_mode()

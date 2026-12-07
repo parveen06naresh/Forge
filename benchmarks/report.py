@@ -40,6 +40,39 @@ def throughput() -> None:
     print()
 
 
+def compile_on_off() -> None:
+    d = json.loads((R / "throughput.json").read_text())
+    runs = {(r["server"], r["concurrency"]): r for r in d["runs"]}
+    levels = sorted({c for k, c in runs if k == "forge-eager"})
+    if not levels:
+        return
+    print("| Concurrent users | Compiled tok/s | Eager tok/s | Change | Compiled per-token p50 | Eager per-token p50 |")
+    print("|---|---|---|---|---|---|")
+    for c in levels:
+        f, e = runs.get(("forge", c)), runs.get(("forge-eager", c))
+        if f and e:
+            print(f"| {c} | {f['tokens_per_s']:.1f} | {e['tokens_per_s']:.1f} "
+                  f"| {100 * (f['tokens_per_s'] / e['tokens_per_s'] - 1):+.1f}% | {ms(f['itl_p50_s'])} | {ms(e['itl_p50_s'])} |")
+    print()
+
+
+def compiler() -> None:
+    d = json.loads((R / "compiler.json").read_text())
+    c = d["compile"]
+    real = lambda ops: sum(v for k, v in ops.items() if k not in ("param", "slice_cols"))  # noqa: E731
+    print(f"Backend {c['backend']}: {real(c['ops_before'])} -> {real(c['ops_after'])} operators, "
+          f"{len(c['kernels'])} generated kernels, compiled in {c['compile_seconds']} s; activation memory "
+          f"{c['planned_bytes_per_token']:,} bytes/token planned vs {c['unplanned_bytes_per_token']:,} unplanned.\n")
+    print("| Step | Eager | Compiled | Speedup | Max relative logit difference |")
+    print("|---|---|---|---|---|")
+    for r in d["shapes"]:
+        what = (f"decode, {r['tokens']} sequence{'s' if r['tokens'] > 1 else ''} at context {r['context']}"
+                if r["kind"] == "decode" else f"prefill, {r['tokens']}-token prompt chunk")
+        print(f"| {what} | {r['eager_ms']:.1f} ms | {r['compiled_ms']:.1f} ms | {r['speedup']:.3f}x "
+              f"| {r['max_rel_logit_diff']:.1e} |")
+    print()
+
+
 def slo() -> None:
     d = json.loads((R / "slo.json").read_text())
     print(f"Limits: per-token (TPOT) {ms(d['tpot_limit_s'])}, TTFT {s(d['ttft_limit_s'])}; {d['requests']} requests per run.\n")
@@ -70,7 +103,8 @@ def router() -> None:
 
 
 if __name__ == "__main__":
-    for name, fn in (("throughput", throughput), ("slo", slo), ("router", router)):
+    for name, fn in (("throughput", throughput), ("compiler", compiler), ("compile on vs off, end to end", compile_on_off),
+                     ("slo", slo), ("router", router)):
         try:
             print(f"### {name}\n")
             fn()

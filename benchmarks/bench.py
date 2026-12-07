@@ -63,16 +63,31 @@ class Server:
         self.fh.close()
 
 
-def machine() -> dict:
+def machine(device: str = "cpu", dtype: str = "float32") -> dict:
     import torch
 
-    cpu = "unknown"
+    cpu = platform.processor() or "unknown"
     try:
         cpu = next(line.split(":", 1)[1].strip() for line in open("/proc/cpuinfo") if line.startswith("model name"))
     except (OSError, StopIteration):
-        pass
-    return {"cpu": cpu, "cores": os.cpu_count(), "torch_threads": torch.get_num_threads(),
-            "python": platform.python_version(), "torch": torch.__version__, "device": "cpu"}
+        try:  # macOS: the chip name, e.g. "Apple M2"
+            cpu = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True,
+                                 check=True).stdout.strip() or cpu
+        except (OSError, subprocess.CalledProcessError):
+            pass
+    return {"cpu": cpu, "cores": os.cpu_count(), "torch_threads": torch.get_num_threads(), "os": platform.platform(),
+            "python": platform.python_version(), "torch": torch.__version__, "device": device, "dtype": dtype}
+
+
+def device_args(a) -> list[str]:
+    return ["--device", a.device, "--dtype", a.dtype]
+
+
+SERVER_ARGS = {  # throughput servers: the SLO controller is off so it measures raw engine speed
+    "forge": ["--slo-controller", "off"],
+    "forge-eager": ["--slo-controller", "off", "--compile", "off"],
+    "naive": ["--baseline"],
+}
 
 
 def filler_prompts(n: int, words: int, seed: int) -> list[str]:
@@ -98,11 +113,11 @@ def save(path: str, data: dict) -> None:
 
 # --------------------------------------------------------------------- 1-3: throughput, TTFT, latency
 def cmd_throughput(a) -> None:
-    out = {"benchmark": "throughput", "machine": machine(), "model": a.model, "prompt_words": a.prompt_words,
+    out = {"benchmark": "throughput", "machine": machine(a.device, a.dtype), "model": a.model, "prompt_words": a.prompt_words,
            "max_tokens": a.max_tokens, "usd_per_hour": a.usd_per_hour, "runs": []}
     prompts = filler_prompts(max(a.requests_per_level), a.prompt_words, seed=1)
     for server_kind in a.servers:
-        extra = ["--baseline"] if server_kind == "naive" else ["--slo-controller", "off"]
+        extra = SERVER_ARGS[server_kind] + device_args(a)
         with Server(["--model", a.model, "--usd-per-hour", str(a.usd_per_hour), *extra], a.port,
                     ROOT / f"results/logs/throughput-{server_kind}.log") as srv:
             name = srv.get("/health")["models"][0]
@@ -123,7 +138,7 @@ def cmd_throughput(a) -> None:
 
 # --------------------------------------------------------------------- 5: SLO controller on vs off
 def cmd_slo(a) -> None:
-    out = {"benchmark": "slo", "machine": machine(), "model": a.model, "requests": a.requests,
+    out = {"benchmark": "slo", "machine": machine(a.device, a.dtype), "model": a.model, "requests": a.requests,
            "tpot_limit_s": a.tpot_ms / 1e3, "ttft_limit_s": a.ttft_ms / 1e3, "max_tokens": a.max_tokens,
            "long_frac": a.long_frac, "short_words": a.short_words, "long_words": a.long_words, "runs": []}
     for rate in a.rate:
@@ -136,7 +151,7 @@ def cmd_slo(a) -> None:
         long = filler_prompts(a.requests, a.long_words, seed=3)
         for mode in ("off", "on"):
             args = ["--model", a.model, "--slo-controller", mode, "--slo-tpot-ms", str(a.tpot_ms),
-                    "--slo-ttft-ms", str(a.ttft_ms), "--usd-per-hour", str(a.usd_per_hour)]
+                    "--slo-ttft-ms", str(a.ttft_ms), "--usd-per-hour", str(a.usd_per_hour), *device_args(a)]
             with Server(args, a.port, ROOT / f"results/logs/slo-{rate}-{mode}.log") as srv:
                 name = srv.get("/health")["models"][0]
                 asyncio.run(closed_loop(srv.url, [{"model": name, "messages": [{"role": "user", "content": short[0]}],
@@ -199,10 +214,12 @@ def main() -> None:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--port", type=int, default=8100)
     common.add_argument("--usd-per-hour", type=float, default=0.179)
+    common.add_argument("--device", default="cpu", help="cpu, mps or cuda: passed to every server")
+    common.add_argument("--dtype", default="float32", choices=["float32", "float16", "bfloat16"])
 
     t = sub.add_parser("throughput", parents=[common])
     t.add_argument("--model", required=True)
-    t.add_argument("--servers", nargs="+", default=["forge", "naive"], choices=["forge", "naive"])
+    t.add_argument("--servers", nargs="+", default=["forge", "naive"], choices=list(SERVER_ARGS))
     t.add_argument("--concurrency", type=int, nargs="+", default=[1, 16, 64])
     t.add_argument("--requests-per-level", type=int, nargs="+", default=[8, 32, 64])
     t.add_argument("--prompt-words", type=int, default=60)

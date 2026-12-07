@@ -1,0 +1,104 @@
+{
+  "benchmark": "compiler",
+  "machine": {
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+    "cores": 4,
+    "torch_threads": 4,
+    "python": "3.13.18",
+    "torch": "2.15.0+cu132",
+    "device": "cpu"
+  },
+  "model": "models/qwen2.5-0.5b-shape",
+  "reps": 15,
+  "compile": {
+    "backend": "cpp",
+    "ops_before": {
+      "param": 292,
+      "rms_norm": 49,
+      "linear": 169,
+      "take_rows": 49,
+      "rope": 48,
+      "attention": 24,
+      "add": 48,
+      "silu": 24,
+      "mul": 24
+    },
+    "ops_after": {
+      "param": 172,
+      "rms_norm": 1,
+      "linear": 97,
+      "slice_cols": 24,
+      "take_rows": 4,
+      "rope_qk": 24,
+      "attention": 24,
+      "add_rms_norm": 48,
+      "silu_mul": 24
+    },
+    "rewrites": {
+      "cse": 46,
+      "sink_gather": 1,
+      "fuse_linears": 48,
+      "fuse_silu_mul": 24,
+      "fuse_rope_qk": 24,
+      "fuse_add_rms_norm": 48,
+      "dce": 0
+    },
+    "buffers": 11,
+    "planned_bytes_per_token": 72960,
+    "unplanned_bytes_per_token": 2691072,
+    "kernels": [
+      "add_rms_norm_896",
+      "rms_norm_896",
+      "rope_qk_14_2_64_0_896",
+      "silu_mul_4864"
+    ],
+    "compile_seconds": 0.199
+  },
+  "shapes": [
+    {
+      "kind": "decode",
+      "tokens": 1,
+      "context": 200,
+      "eager_ms": 76.94,
+      "compiled_ms": 70.25,
+      "max_rel_logit_diff": 2.1194032342464197e-06,
+      "speedup": 1.095
+    },
+    {
+      "kind": "decode",
+      "tokens": 16,
+      "context": 200,
+      "eager_ms": 166.69,
+      "compiled_ms": 164.24,
+      "max_rel_logit_diff": 3.2214966267929412e-06,
+      "speedup": 1.015
+    },
+    {
+      "kind": "decode",
+      "tokens": 64,
+      "context": 200,
+      "eager_ms": 369.19,
+      "compiled_ms": 344.89,
+      "max_rel_logit_diff": 3.221497536287643e-06,
+      "speedup": 1.07
+    },
+    {
+      "kind": "prefill",
+      "tokens": 128,
+      "context": 0,
+      "eager_ms": 339.91,
+      "compiled_ms": 333.2,
+      "max_rel_logit_diff": 1.9820940906356554e-06,
+      "speedup": 1.02
+    },
+    {
+      "kind": "prefill",
+      "tokens": 512,
+      "context": 0,
+      "eager_ms": 1587.53,
+      "compiled_ms": 1465.15,
+      "max_rel_logit_diff": 1.5734095768493717e-06,
+      "speedup": 1.084
+    }
+  ]
+}

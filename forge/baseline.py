@@ -29,19 +29,20 @@ class NaiveEngine:
     slo = None
 
     def __init__(self, name: str, path: str, dtype: torch.dtype = torch.float32, usd_per_hour: float = 0.179,
-                 seed: int = 0):
+                 seed: int = 0, device: str = "cpu"):
         from transformers import AutoModelForCausalLM
 
         self.name = name
         self.tokenizer = load_tokenizer(path)
         try:
-            self.model = AutoModelForCausalLM.from_pretrained(path, dtype=dtype).eval()
+            self.model = AutoModelForCausalLM.from_pretrained(path, dtype=dtype).to(device).eval()
         except Exception as e:  # noqa: BLE001
             raise ModelLoadError(f"cannot load weights for {path!r}: {e}") from e
         self.stop_ids = eos_ids(path, self.tokenizer)
         self.max_len = self.model.config.max_position_embeddings
         self.metrics = Metrics(name, usd_per_hour)
-        self.gen = torch.Generator().manual_seed(seed)
+        self.device = device
+        self.gen = torch.Generator(device=device).manual_seed(seed)
         self._cv = threading.Condition()
         self._queue: deque[Request] = deque()
         self._aborted: set[int] = set()
@@ -79,9 +80,10 @@ class NaiveEngine:
 
     @torch.inference_mode()
     def _generate(self, r: Request) -> None:
-        temp = torch.tensor([r.params.temperature])
-        top_p = torch.tensor([r.params.top_p])
-        ids = torch.tensor([r.prompt_ids])
+        dev = self.device
+        temp = torch.tensor([r.params.temperature], device=dev)
+        top_p = torch.tensor([r.params.top_p], device=dev)
+        ids = torch.tensor([r.prompt_ids], device=dev)
         past = None
         while True:
             t0 = time.perf_counter()
@@ -102,7 +104,7 @@ class NaiveEngine:
                 r.on_token(tok, reason)
             if reason:
                 return
-            ids = torch.tensor([[tok]])
+            ids = torch.tensor([[tok]], device=dev)
 
     def _loop(self) -> None:
         while True:
