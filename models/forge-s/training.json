@@ -1,0 +1,8 @@
+{
+  "name": "forge-s",
+  "params": 443008,
+  "steps": 2500,
+  "batch_size": 128,
+  "train_seconds": 268.1,
+  "exact_match_400": 0.8125
+}

@@ -1,0 +1,19 @@
+[project]
+name = "forge-serve"
+version = "0.1.0"
+description = "Forge: an OpenAI-compatible LLM inference server with continuous batching, chunked prefill, a paged KV cache, a cost/quality router and an SLO controller"
+authors = [{ name = "Parveen Kumar Naresh Kumar" }]
+license = { text = "MIT" }
+requires-python = ">=3.10"
+readme = "README.md"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 130
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["B008", "B905"]
