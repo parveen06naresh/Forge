@@ -75,7 +75,12 @@ def machine(device: str = "cpu", dtype: str = "float32") -> dict:
                                  check=True).stdout.strip() or cpu
         except (OSError, subprocess.CalledProcessError):
             pass
-    return {"cpu": cpu, "cores": os.cpu_count(), "torch_threads": torch.get_num_threads(), "os": platform.platform(),
+    gpu = None
+    if device.startswith("cuda") and torch.cuda.is_available():
+        gpu = torch.cuda.get_device_name(0)
+    elif device == "mps":
+        gpu = "Apple GPU (MPS)"
+    return {"cpu": cpu, "gpu": gpu, "cores": os.cpu_count(), "torch_threads": torch.get_num_threads(), "os": platform.platform(),
             "python": platform.python_version(), "torch": torch.__version__, "device": device, "dtype": dtype}
 
 

@@ -7,7 +7,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-R = Path(__file__).resolve().parent.parent / "results"
+ROOT_RESULTS = Path(__file__).resolve().parent.parent / "results"
+R = ROOT_RESULTS
 
 
 def ms(x):
@@ -89,7 +90,10 @@ def slo() -> None:
 
 
 def router() -> None:
-    cal = json.loads((R / "router_calibration.json").read_text())
+    cal_path = R / "router_calibration.json"
+    if not cal_path.exists():  # device runs (results/gpu, results/mps) reuse the committed router policy
+        cal_path = ROOT_RESULTS / "router_calibration.json"
+    cal = json.loads(cal_path.read_text())
     d = json.loads((R / "router_bench.json").read_text())
     print(f"Router certificate: epsilon {cal['epsilon']}, delta {cal['delta']}, calibrated on "
           f"{cal['certificate']['n_cal']} prompts; upper bound on accuracy loss {pct(cal['certificate']['risk_ucb'])}.\n")
@@ -103,6 +107,11 @@ def router() -> None:
 
 
 if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--results", default=str(ROOT_RESULTS), help="directory of result JSON files")
+    R = Path(ap.parse_args().results).resolve()
     for name, fn in (("throughput", throughput), ("compiler", compiler), ("compile on vs off, end to end", compile_on_off),
                      ("slo", slo), ("router", router)):
         try:
